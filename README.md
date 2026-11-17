@@ -341,7 +341,7 @@ library does not compile: `wasm_api.c` (the calls a browser host makes —
 uploads, jam voices, meters), `snapshot.c` (the state block the tracker's
 display reads) and `wasm_parts.c` (hooks for the tracker's tests).
 
-In step with taudplay 5.0.4 (Microtone.js 5.0.4, engine 90973242994f).
+In step with taudplay 5.0.5 (Microtone.js 5.0.5, engine 4fd38630cf5d).
 
 ## Licence
 
