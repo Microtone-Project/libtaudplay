@@ -13,8 +13,60 @@
 #include "taud_internal.h"
 #include "snap_layout.h"
 
+#if SNAP_LS_FRAMES != LANE_SCOPE_FRAMES
+#error "protocol.js SNAP_LS_FRAMES and LANE_SCOPE_FRAMES disagree"
+#endif
+
+/* What the meters read as a voice's loudness: its envelope (whether or not
+ * the instrument HAS a volume envelope, as the page has always had it), its
+ * fadeout, its mix volume and its lane's fader, clamped to 0…1. */
+static float voice_eff_volume_at(const TaudVoice *v, int fader)
+{
+    double effEnvVol = v->volEnvOn ? v->envVolMix : 1.0;
+    double faderGain = (255 - fader) / 255.0;
+    double ev = effEnvVol * v->fadeoutMix * v->currentMixVolume * faderGain;
+    return (float)(ev < 0 ? 0 : ev > 1 ? 1 : ev);
+}
+
+static float voice_eff_volume(const TaudVoice *v) { return voice_eff_volume_at(v, v->fader); }
+
+/* The fader the mixer hears a voice through: its own, or — a background voice
+ * (a layer, an NNA ghost) — its lane's when that is lower (mixer.c's bgFader),
+ * so a muted lane's layers and ghosts read silent too. */
+static int mixer_fader(const TaudEngine *e, const TaudVoice *v)
+{
+    const TaudVoice *src;
+    if (v >= e->voices && v < e->voices + TOTAL_VOICES) return v->fader;
+    src = v->sourceChannel >= 0 && v->sourceChannel < TOTAL_VOICES ? &e->voices[v->sourceChannel] : NULL;
+    return src != NULL && src->fader > v->fader ? src->fader : v->fader;
+}
+
+static float voice_note(const TaudVoice *v)
+{
+    return (float)(js_toint32(v->renderPitch > 0 ? v->renderPitch : v->noteVal) & 0xffff);
+}
+
+/* The lane a voice sounds for, as a source of its own: a lane's own voice,
+ * or a layer child of one; -1 for an NNA ghost, and for an FM operator, which
+ * the rack mixes as one signal (engine spec §5.5.1). */
+static int source_lane(const TaudEngine *e, const TaudVoice *v)
+{
+    if (v >= e->voices && v < e->voices + TOTAL_VOICES) return (int)(v - e->voices);
+    if (v->isLayerChild && !v->fmOperator && v->sourceChannel >= 0 && v->sourceChannel < TOTAL_VOICES &&
+        e->voices[v->sourceChannel].active) return v->sourceChannel;
+    return -1;
+}
+
+/* How loud the mixer makes a voice before the song's own gains: the meter's
+ * reading times the layer's mix gain and its zone's attenuation. */
+static float voice_loudness(const TaudEngine *e, const TaudVoice *v)
+{
+    double l = (double)voice_eff_volume_at(v, mixer_fader(e, v)) * v->layerMixGain * v->activeAttenGain;
+    return (float)(l < 0 ? 0 : l > 1 ? 1 : l);
+}
+
 /* One voice's envelope-playhead entry at index n, if it is sounding. */
-static int put_env_playhead(float *f, int n, const TaudVoice *v)
+static int put_env_playhead(const TaudEngine *e, float *f, int n, const TaudVoice *v)
 {
     float *o;
     if (!v->active || n >= SNAP_EP_MAX) return n;
@@ -28,6 +80,17 @@ static int put_env_playhead(float *f, int n, const TaudVoice *v)
     o[SNAP_EP_PITCH_TIME] = (float)v->envPitchTimeSec;
     o[SNAP_EP_FILTER_IDX] = (float)v->envFilterIndex;
     o[SNAP_EP_FILTER_TIME] = (float)v->envFilterTimeSec;
+    o[SNAP_EP_NOTE] = voice_note(v);
+    o[SNAP_EP_EFF_VOL] = voice_eff_volume_at(v, mixer_fader(e, v));
+    o[SNAP_EP_SAMPLE_PTR] = (float)v->activeSamplePtr;
+    o[SNAP_EP_SAMPLE_LEN] = (float)v->activeSampleLength;
+    o[SNAP_EP_SAMPLE_POS] = (float)v->samplePos;
+    o[SNAP_EP_LANE] = (float)source_lane(e, v);
+    o[SNAP_EP_PAN] = (float)te_voice_pan_byte(v);
+    /* A stereo song reports its pan byte on the front arc, as the lane block. */
+    o[SNAP_EP_AZIMUTH] = (float)(e->ts_surroundModel == SURROUND_STEREO ? te_voice_pan_byte(v) : te_voice_azimuth(v));
+    o[SNAP_EP_ELEVATION] = (float)(e->ts_surroundModel == SURROUND_SPATIAL ? te_voice_elevation(v) : 0.0);
+    o[SNAP_EP_LOUD] = voice_loudness(e, v);
     return n + 1;
 }
 
@@ -48,12 +111,7 @@ void te_fill_snapshot(TaudEngine *e, float *f)
         float *o = f + SNAP_HEADER_SIZE + vi * SNAP_VOICE_STRIDE;
         o[SNAP_V_ACTIVE] = v->active ? 1.0f : 0.0f;
         if (v->active) {
-            /* The meter's own reading, which does not ask whether the
-             * instrument HAS a volume envelope (as the page has always had it). */
-            double effEnvVol = v->volEnvOn ? v->envVolMix : 1.0;
-            double faderGain = (255 - v->fader) / 255.0;
-            double ev = effEnvVol * v->fadeoutMix * v->currentMixVolume * faderGain;
-            o[SNAP_V_EFF_VOL] = (float)(ev < 0 ? 0 : ev > 1 ? 1 : ev);
+            o[SNAP_V_EFF_VOL] = voice_eff_volume(v);
             /* Where the lane SOUNDS: the sum the mixer pans by, and for a
              * metainstrument the mix-weighted mean of its layers. */
             o[SNAP_V_EFF_PAN] = (float)te_display_pan_byte(e, vi, v);
@@ -67,7 +125,7 @@ void te_fill_snapshot(TaudEngine *e, float *f)
                 o[SNAP_V_AZIMUTH] = o[SNAP_V_EFF_PAN];
                 o[SNAP_V_ELEVATION] = 0.0f;
             }
-            o[SNAP_V_NOTE] = (float)(js_toint32(v->renderPitch > 0 ? v->renderPitch : v->noteVal) & 0xffff);
+            o[SNAP_V_NOTE] = voice_note(v);
             /* The pattern-level instrument (a meta's slot), not the layer it
              * resolved to. */
             o[SNAP_V_INST] = (float)((v->displayInst != 0 ? v->displayInst : v->instrumentId) & 0x3ff);
@@ -113,9 +171,34 @@ void te_fill_snapshot(TaudEngine *e, float *f)
     /* Envelope playheads: lane voices first, then the background voices (FM
      * operators, layers, NNA ghosts), each tagged with the instrument it is
      * actually playing. */
-    for (vi = 0; vi < SNAP_MAX_VOICES; vi++) n = put_env_playhead(f, n, &e->voices[vi]);
-    for (i = 0; i < e->bgCount; i++) n = put_env_playhead(f, n, e->bg[i]);
+    for (vi = 0; vi < SNAP_MAX_VOICES; vi++) n = put_env_playhead(e, f, n, &e->voices[vi]);
+    for (i = 0; i < e->bgCount; i++) n = put_env_playhead(e, f, n, e->bg[i]);
     f[SNAP_EP_COUNT] = (float)n;
+    /* The lane wavescopes (item 358): each lane's ring, oldest frame first. */
+    if (e->laneScopeOn) {
+        int lanes = te_channel_count(e), l, w = e->laneScopeWrite;
+        f[SNAP_LS_LANES] = (float)lanes;
+        for (l = 0; l < lanes; l++) {
+            const float *ring = e->laneScope + l * LANE_SCOPE_FRAMES;
+            float *o = f + SNAP_LS_DATA + l * SNAP_LS_FRAMES;
+            memcpy(o, ring + w, sizeof(float) * (size_t)(LANE_SCOPE_FRAMES - w));
+            memcpy(o + (LANE_SCOPE_FRAMES - w), ring, sizeof(float) * (size_t)w);
+        }
+    } else {
+        f[SNAP_LS_LANES] = 0.0f;
+    }
+    /* The lane peak meters (item 379): each lane's peak since the last
+     * snapshot, which takes it (the next one starts from silence). */
+    if (e->lanePeakOn) {
+        int lanes = te_channel_count(e), l;
+        f[SNAP_LP_LANES] = (float)lanes;
+        for (l = 0; l < lanes; l++) {
+            f[SNAP_LP_DATA + l] = e->lanePeak[l];
+            e->lanePeak[l] = 0.0f;
+        }
+    } else {
+        f[SNAP_LP_LANES] = 0.0f;
+    }
     /* The Mixing tab's meters, one block per seat. */
     te_fill_imix_meters(e, f);
     /* The master strip's and the Mastering view's (meters.c). */
