@@ -29,6 +29,24 @@ static void schedule_dxny_action(TaudVoice *v, int sArg, int delayTick)
 }
 
 /* "Instrument byte without retrigger" (no-note-inst and porta+inst rows). */
+/* The patch an instrument byte re-binds a SOUNDING note to (no trigger: the
+ * byte alone, or a glide naming its instrument). It takes no turn. In round
+ * robin and random (§9.11) a note re-bound to the instrument it is playing
+ * keeps the alternative it sounds, when that one still contains it, rather
+ * than the next turn's; first match is the first patch, as always. */
+static const TaudPatch *rebind_patch(TaudEngine *e, const TaudVoice *v, int instId, int vol)
+{
+    const TaudInst *inst = &e->instruments[instId];
+    const TaudPatch *cur;
+    if (inst->patchMode != PATCH_MODE_FIRST && v->active && v->instrumentId == instId &&
+            (cur = te_patch_at(inst, v->activePatchIndex)) != NULL && !cur->fallback &&
+            te_pitch_in_range(v->noteVal, cur->pitchStart, cur->dLo, cur->pitchEnd, cur->dHi) &&
+            vol >= cur->volumeStart && vol <= cur->volumeEnd) {
+        return cur;
+    }
+    return te_inst_resolve_patch(inst, v->noteVal, vol);
+}
+
 static void apply_instrument_change(TaudEngine *e, TaudVoice *v, const TaudInst *newInst,
                                     const TaudPatch *newPatch, bool reAttack, bool mayCarry)
 {
@@ -256,18 +274,15 @@ void te_apply_tracker_row(TaudEngine *e)
             } else if (row->instrment != 0 && !inst_is_meta(&e->instruments[row->instrment])) {
                 const TaudInst *newInst;
                 const TaudPatch *newPatch;
+                newPatch = rebind_patch(e, voice, row->instrment, te_narrow_vol_axis(e, voice->noteVolume));
                 voice->instrumentId = row->instrment;
                 newInst = &e->instruments[voice->instrumentId];
-                newPatch = te_inst_resolve_patch(newInst, voice->noteVal, te_narrow_vol_axis(e, voice->noteVolume));
                 apply_instrument_change(e, voice, newInst, newPatch, false, false);
             }
             schedule_dxny_action(voice, sArg, sDelayTick);
         } else if (note == 0x0001) {
             if (sDelayTick > 0) defer_note(voice, sDelayTick, 0x0001);
-            else {
-                voice->keyOff = true;
-                te_apply_key_lift(voice, &e->instruments[voice->instrumentId]);
-            }
+            else te_key_off(e, voice, false);
             schedule_dxny_action(voice, sArg, sDelayTick);
         } else if (note == 0x0002) {
             if (sDelayTick > 0) defer_note(voice, sDelayTick, 0x0002);
@@ -304,12 +319,18 @@ void te_apply_tracker_row(TaudEngine *e)
                     bool mayCarry = !voice->keyOff && !voice->noteFading && row->instrment == voice->instrumentId;
                     const TaudInst *newInst;
                     const TaudPatch *newPatch;
+                    newPatch = rebind_patch(e, voice, row->instrment, te_narrow_vol_axis(e, voice->noteVolume));
                     voice->instrumentId = row->instrment;
                     newInst = &e->instruments[voice->instrumentId];
-                    newPatch = te_inst_resolve_patch(newInst, voice->noteVal, te_narrow_vol_axis(e, voice->noteVolume));
                     apply_instrument_change(e, voice, newInst, newPatch, true, mayCarry);
                 }
-            } else if (sArg >= 0) {
+                /* A glide triggers nothing, but its row's S $Dxny action is
+                 * still the row's: $n, $y ticks after tick $x. */
+                schedule_dxny_action(voice, sArg, sDelayTick);
+            } else if (sDelayTick > 0) {
+                /* Only a delay defers: S $D0ny triggers now, as a sentinel's
+                 * does, and its action is scheduled below — deferred to tick 0
+                 * it was never triggered, the tick events running from tick 1. */
                 voice->noteDelayTick = sDelayTick;
                 voice->delayedNote = note;
                 voice->delayedInst = row->instrment;

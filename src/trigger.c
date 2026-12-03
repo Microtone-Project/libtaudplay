@@ -173,43 +173,37 @@ static inline bool bg_leaving(const TaudVoice *v)
         (v->fmOperator && v->fmParent != NULL && v->fmParent->rampOutSamples > 0);
 }
 
-/* Cap the pool at e->bgLimit SOUNDING voices (the polyphony limit,
- * MAX_BG_VOICES unless the host set another): the evicted voice is ramped
- * out, not dropped; a hard drop only past twice the cap. */
+/* Cap the pool at e->bgLimit sounding NOTES (the polyphony limit,
+ * MAX_BG_VOICES unless the host set another): a ghost, a layer child — and an
+ * FM rack, which is one note however many operators it has. An operator is an
+ * operand of the note it shapes, not a note (spec §5.5.1, "Cost"): it does not
+ * count, and it goes when its rack goes. The evicted voice is ramped out, not
+ * dropped; a hard drop only past twice the cap. */
 void te_cap_background_voices(TaudEngine *e)
 {
-    int live = 0, i;
-    for (i = 0; i < e->bgCount; i++) if (!bg_leaving(e->bg[i])) live++;
+    int live = 0, held = 0, i;
+    for (i = 0; i < e->bgCount; i++) {
+        if (e->bg[i]->fmOperator) continue;
+        held++;
+        if (!bg_leaving(e->bg[i])) live++;
+    }
     while (live > e->bgLimit) {
         int idx = -1;
-        TaudVoice *culled;
         for (i = 0; i < e->bgCount; i++) {
             const TaudVoice *v = e->bg[i];
             if (!bg_leaving(v) && !v->isLayerChild && !v->fmOperator) { idx = i; break; }
         }
         if (idx < 0) for (i = 0; i < e->bgCount; i++) if (!bg_leaving(e->bg[i]) && !e->bg[i]->fmOperator) { idx = i; break; }
-        if (idx < 0) for (i = 0; i < e->bgCount; i++) if (!bg_leaving(e->bg[i])) { idx = i; break; }
-        culled = e->bg[idx];
-        if (culled->fmOperator) {
-            drop_background_voice(e, idx);
-            live--;
-            continue;
-        }
-        te_start_cut_ramp(e, culled);
+        /* A ghosted rack's operands follow its carrier's ramp (bg_leaving). */
+        te_start_cut_ramp(e, e->bg[idx]);
         live--;
-        if (culled->fmRig != NULL) {
-            for (i = 0; i < e->bgCount; i++) {
-                const TaudVoice *bg = e->bg[i];
-                if (bg->fmOperator && bg->fmParent == culled && bg->active) live--;
-            }
-        }
     }
-    while (e->bgCount > 2 * e->bgLimit) {
+    while (held > 2 * e->bgLimit) {
         int idx = -1;
         for (i = 0; i < e->bgCount; i++) if (!e->bg[i]->isLayerChild && !e->bg[i]->fmOperator) { idx = i; break; }
         if (idx < 0) for (i = 0; i < e->bgCount; i++) if (!e->bg[i]->fmOperator) { idx = i; break; }
-        if (idx < 0) idx = 0;
         drop_background_voice(e, idx);
+        held--;
     }
 }
 
@@ -227,7 +221,7 @@ static void release_layer_children(TaudEngine *e, int vi)
         switch (nna) {
         case 0:
         case 4:
-            if (!bg->keyOff) { bg->keyOff = true; te_apply_key_lift(bg, &e->instruments[bg->instrumentId]); }
+            if (!bg->keyOff) te_key_off(e, bg, false);
             break;
         case 1: te_start_cut_ramp(e, bg); break; /* ramped out, as layer 0's ghost is */
         case 3: bg->noteFading = true; break;
@@ -502,6 +496,8 @@ static void trigger_fm_rack(TaudEngine *e, TaudVoice *voice, int vi, double note
         rig->voices[k] = op;
         te_bg_push(e, op);
     }
+    if ((meta->flags & META_FM_RANDOM_PHASE) != 0) te_fm_random_phase(e, rig, noteVal);
+    te_fm_choose_summed(e, rig);
     te_cap_background_voices(e);
 }
 
@@ -542,7 +538,8 @@ static void trigger_note_seed(TaudEngine *e, TaudVoice *voice, double noteVal, i
     if (volOverride >= 0) seedVolForLookup = te_narrow_vol_axis(e, volOverride);
     else if (instId != 0) seedVolForLookup = te_row_volume_from_default(inst, NULL, 0x3f);
     else seedVolForLookup = te_narrow_vol_axis(e, voice->noteVolume);
-    patch = te_inst_resolve_patch(inst, noteVal, seedVolForLookup);
+    /* The trigger takes its turn among the patches that contain it (§9.11). */
+    patch = te_inst_take_patch(e, &e->instruments[voice->instrumentId], noteVal, seedVolForLookup);
     te_apply_active_sample(voice, inst, patch);
     /* A formant instrument sung from a chip instrument (§7.6) takes the
      * chip's C2SPD where its sample's rate would be: the pitch is the chip's. */
@@ -981,8 +978,7 @@ static void release_ghost(TaudEngine *e, TaudVoice *bg, int nna)
     if (nna == 1) {
         te_start_cut_ramp(e, bg);
     } else if (nna == 0 || nna == 4) {
-        bg->keyOff = true;
-        te_apply_key_lift(bg, &e->instruments[bg->instrumentId]);
+        te_key_off(e, bg, false);
     } else if (nna == 3) {
         bg->noteFading = true;
     }
@@ -1070,10 +1066,7 @@ void te_apply_past_note_action(TaudEngine *e, int channel, int action)
     case 1:
         for (i = 0; i < e->bgCount; i++) {
             TaudVoice *bg = e->bg[i];
-            if (bg->sourceChannel == channel) {
-                bg->keyOff = true;
-                te_apply_key_lift(bg, &e->instruments[bg->instrumentId]);
-            }
+            if (bg->sourceChannel == channel) te_key_off(e, bg, false);
         }
         break;
     case 2:

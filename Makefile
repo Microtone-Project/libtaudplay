@@ -66,6 +66,10 @@ check: all tests/compare tests/scenario tests/jsmath_check tests/wavcheck
 	FUZZ_CUTS=1 FUZZ_INSTS=layered JS=$(JS) sh tests/fuzz.sh 1 4 8
 	FUZZ_REPEAT=1 JS=$(JS) sh tests/fuzz.sh 1 4 8
 	FUZZ_IPIT=1 JS=$(JS) sh tests/fuzz.sh 1 8 8
+	FUZZ_INSTS=fm JS=$(JS) sh tests/fuzz.sh 1 8 8
+	FUZZ_ZFADE=1 FUZZ_INSTS=layered JS=$(JS) sh tests/fuzz.sh 1 4 8
+	FUZZ_ROWFX=1 JS=$(JS) sh tests/fuzz.sh 1 4 8
+	FUZZ_ZONES=1 JS=$(JS) sh tests/fuzz.sh 1 8 8
 
 clean:
 	rm -f $(OBJS) libtaudplay.a taudplay tests/compare tests/scenario tests/robust tests/jsmath_check tests/wavcheck

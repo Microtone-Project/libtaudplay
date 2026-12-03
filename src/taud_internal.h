@@ -85,10 +85,10 @@
 #define INTERP_SNES 4
 #define INTERP_NES_DPCM 5
 
-#define SINC_WIDTH 3
-#define SINC_PRECISION 1024
-#define SINC_TABLE_SIZE (SINC_PRECISION * SINC_WIDTH)
-#define SINC_TAPS (SINC_WIDTH * 2)   /* the taps a phase in [0, 1) reaches: −2…+3 */
+/* The default interpolation's reach (engine spec §8.3): the 4-point cubic
+ * Hermite reads the bytes i0 − 1 … i0 + 2 around a position in [i0, i0 + 1). */
+#define HERMITE_BEHIND 1
+#define HERMITE_AHEAD 2
 
 #define NUM_INTERRUPTS 16
 #define AUDITION_SLOT 1024
@@ -233,11 +233,27 @@ typedef struct {
     bool hasChanBlock;
     int chanCount, chanMode, chanFlags, chanPtrCount;
     uint32_t chanPtrs[15];
+    /* Version byte bit 6 (§9.11): a FALLBACK patch, which a trigger reaches
+     * only when no ordinary patch contains it. */
+    bool fallback;
+    /* Whose turn it is among the alternatives this patch heads (§9.11 "Round
+     * robin and random"): kept by the FIRST of a trigger's alternatives.
+     * Engine state, not file data: te_reset_patch_turns sets it. */
+    uint32_t turn;
 } TaudPatch;
+
+/* The Ixmp entry header's mode (§9.10, header byte 3 bits 2…3): what a
+ * trigger does when several patches contain it. */
+#define PATCH_MODE_FIRST 0
+#define PATCH_MODE_ROUND_ROBIN 1
+#define PATCH_MODE_RANDOM 2
 
 #define META_MAX_LAYERS 25
 #define META_TYPE_LAYERED 0
 #define META_TYPE_FM 4
+/* Byte 0, bit 2 of a type-4 record: every trigger starts the rack a random
+ * fraction of a period into its sound (File Format §7.7; spec §5.5.1). */
+#define META_FM_RANDOM_PHASE 0x04
 #define META_LAYER_FIXED_PITCH 0x40
 #define FM_MAX_OPERATORS 16
 /* Bytes 4…253 hold an FM rack and its program; byte 255 is every record's
@@ -251,6 +267,11 @@ typedef struct {
 #define FM_OVERSAMPLE_RATE 192000
 #define FM_OVERSAMPLE_MAX 8
 #define FM_DEC_SECTIONS 4
+/* A summed operator's highest component, in cycles per output frame, must
+ * be below this at its trigger (spec §5.5.1 "Summed operators"). */
+#define FM_SUMMED_LIMIT 0.4
+/* A loop longer than this is not a cycle: its operator stays at the rack's rate. */
+#define FM_BAND_SCAN_MAX 16384
 #define FM_DEC_CUTOFF 0.45
 #define FM_WORD_OSC 0x0000
 #define FM_WORD_MOD 0x0400
@@ -587,6 +608,7 @@ typedef struct TaudInst {
 
     TaudPatch *extraPatches;    /* NULL when none */
     int patchCount;
+    int patchMode;              /* PATCH_MODE_*, from the Ixmp entry header */
 
     TaudMeta *meta;             /* NULL unless a metainstrument */
     TaudOplPatch *opl;          /* NULL unless a type-8 OPL instrument */
@@ -762,6 +784,16 @@ typedef struct {
     double opGain[FM_MAX_OPERATORS];
     double held[FM_MAX_OPERATORS];
     double dec[FM_DEC_SECTIONS * 2];
+    /* Summed operators (spec §5.5.1): read at the engine's rate and added
+     * after the low-pass; the shared principal both halves read; whether that
+ * leaves nothing at the rack's rate; the summed half's value, held a
+ * frame; and each
+     * summed operator's band, in cycles per sample of its own. */
+    uint32_t summed;
+    uint32_t shared;
+    bool allSummed;
+    double summedHeld;
+    double band[FM_MAX_OPERATORS];
 } TaudFmRig;
 
 /* Renderer gains for a voice's (at most two) sample channels. */
@@ -1626,13 +1658,6 @@ typedef struct TaudEngine {
     uint32_t mulberry;
 
     /* Tables. */
-    /* The sinc kernel (engine spec §8.3): sincTable[i] is the Hann-windowed
-     * sinc at i ÷ SINC_PRECISION samples from the centre, and 0 at the last
-     * entry, where the window ends. sincPhase is the same numbers laid out
-     * for the sampler: row p holds the six coefficients of sub-sample phase
-     * p, for the taps −2…+3. */
-    double sincTable[SINC_TABLE_SIZE + 1];
-    double sincPhase[SINC_PRECISION * SINC_TAPS];
     /* The FM racks' oversampling factor at this rate, and their low-pass:
      * b0, b1, b2, a1, a2 of each section (a0 = 1), in the order they run. */
     int fmOversample;
@@ -1733,7 +1758,7 @@ void te_upload_sample_inst_blob(TaudEngine *e, const uint8_t *pool, size_t poolL
 void te_upload_pattern(TaudEngine *e, int slot, const uint8_t *bytes, size_t len);
 void te_clear_pattern(TaudEngine *e, int slot);
 void te_upload_cue(TaudEngine *e, int idx, const uint8_t *bytes, size_t len);
-void te_upload_instrument_patches(TaudEngine *e, int slot, const uint8_t *bytes, size_t len);
+void te_upload_instrument_patches(TaudEngine *e, int slot, const uint8_t *bytes, size_t len, int mode);
 void te_set_cell_format(TaudEngine *e, bool wide);
 void te_set_tuning(TaudEngine *e, int baseNote, double freq);
 void te_set_tracker_mixer_flags(TaudEngine *e, int flags);
@@ -1812,6 +1837,8 @@ void te_inst_load_record(TaudInst *inst, const uint8_t *b);
 void te_inst_set_lyric(TaudInst *inst, const TaudLyricEntry *entry);
 int te_parse_patches_blob(const uint8_t *bytes, size_t len, TaudPatch **out);
 const TaudPatch *te_inst_resolve_patch(const TaudInst *inst, double noteVal, int rowVolume);
+const TaudPatch *te_inst_take_patch(struct TaudEngine *e, TaudInst *inst, double noteVal, int rowVolume);
+void te_reset_patch_turns(struct TaudEngine *e, TaudInst *inst);
 const TaudPatch *te_patch_at(const TaudInst *inst, int patchIndex);
 int te_inst_resolve_meta_layers(const TaudInst *inst, double noteVal, int rowVolume, const TaudMetaLayer **out);
 bool te_patch_is_stereo(const TaudPatch *p);
@@ -1918,6 +1945,8 @@ double te_compute_playback_rate(const TaudEngine *e, const TaudVoice *v, double 
 double te_fetch_tracker_sample(TaudEngine *e, TaudVoice *v, TaudInst *inst, int interpMode, double posOffset);
 double te_fetch_tracker_sample_sub(TaudEngine *e, TaudVoice *v, TaudInst *inst, int interpMode, double posOffset,
                                    int n, bool last);
+double te_fetch_operator_sub(TaudEngine *e, TaudVoice *v, TaudInst *inst, int interpMode, double posOffset,
+                             int n, bool last);
 double te_bessel_i0(double x);
 double te_fm_decimate(const TaudEngine *e, double *state, double x);
 void te_fetch_tracker_sample_stereo(TaudEngine *e, TaudVoice *v, TaudInst *inst, int interpMode, double out[2]);
@@ -1935,6 +1964,8 @@ double te_advance_elev_ramp(const TaudEngine *e, TaudVoice *v, double target);
 /* envelope.c */
 void te_apply_key_lift(TaudVoice *v, const TaudInst *inst);
 void te_force_key_lift(TaudVoice *v);
+bool te_plays_through_key_off(const TaudEngine *e, const TaudVoice *v);
+bool te_key_off(TaudEngine *e, TaudVoice *v, bool force);
 void te_advance_envelope(TaudEngine *e, TaudVoice *v, double tickSec);
 double te_seed_pf_role(const TaudEnvPoint *env, int loopWord, int susWord, int *idxOut, double *timeOut);
 void te_advance_pitch_envelope(TaudVoice *v, double tickSec);
@@ -1954,6 +1985,10 @@ double te_apply_taud_voice_fx(const TaudVoice *v, double sample, int *bitcrusher
 void te_fm_rig_init(TaudFmRig *rig, int count);
 void te_fm_rig_clone(TaudFmRig *dst, const TaudFmRig *src);
 void te_fm_referenced_operators(const uint16_t *program, int len, int count, uint8_t *used);
+void te_fm_random_phase(TaudEngine *e, TaudFmRig *rig, double noteVal);
+uint32_t te_fm_summed_candidates(const uint16_t *program, int len, int count);
+void te_fm_choose_summed(TaudEngine *e, TaudFmRig *rig);
+double te_fm_operator_band(const TaudEngine *e, const TaudVoice *v, const TaudInst *inst);
 void te_fm_seed_gains(TaudFmRig *rig, const TaudMeta *meta);
 double te_render_fm_voice(TaudEngine *e, TaudVoice *v, int interpMode, double spt, int64_t frame);
 void te_drop_fm_operators(TaudEngine *e, int vi);
@@ -2160,6 +2195,7 @@ bool te_generate_tracker_audio(TaudEngine *e, int frames);
 
 typedef struct {
     int instId;
+    int mode;                   /* header byte 3 bits 2…3: PATCH_MODE_* */
     const uint8_t *blob;
     size_t len;
 } TaudIxmpEntry;

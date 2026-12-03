@@ -314,6 +314,16 @@ your compiler and your platform produce the engine's bits. It runs:
   three instruments whose Duplicate Check is the same-note kind, with
   glissando (`S $1x`) switched on and off — the same pitch keeps coming back,
   one of them just past a semitone's rounding edge.
+  `FUZZ_ZFADE=1` makes `Z $Exxx` (a note's own fadeout step) a third of every
+  effect command, best with `FUZZ_INSTS=layered`. An FM rack drawn with
+  Easy Mode's mark also starts at a random phase.
+  `FUZZ_ROWFX=1` fills most rows with the commands that act on a sounding
+  note: `S $Dxny` (a delay of 0 included), `S $2x` under vibrato, fine slides,
+  and `G`/`L` glides with their row's `S $Dxny`.
+  `FUZZ_ZONES=1` gives every keyboard map overlapping zones in first-match,
+  round-robin, random or the reserved mode, fallback zones among them, and
+  repeats a lane's instrument byte alone on quiet rows, re-binding the note
+  that sounds.
   `FUZZ_INSTS=opl`, `psg`, `formant`, `fm` or `layered` narrows the patterns to one kind;
   `FUZZ_WILD=1` fills the OPL, PSG and formant blocks with random bytes.
 
@@ -341,7 +351,7 @@ library does not compile: `wasm_api.c` (the calls a browser host makes —
 uploads, jam voices, meters), `snapshot.c` (the state block the tracker's
 display reads) and `wasm_parts.c` (hooks for the tracker's tests).
 
-In step with taudplay 5.2.0 (Microtone.js 5.2.0, engine 73924a1d5673).
+In step with taudplay 5.3.0 (Microtone.js 5.3.0, engine 241ca9b14ae7).
 
 ## Licence
 
